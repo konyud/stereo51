@@ -34,6 +34,10 @@ from scipy import signal
 
 EPS = 1e-12
 
+
+class ConvertAborted(Exception):
+    """Пользователь отменил конвертацию (колбэк прогресса вернул False)."""
+
 PRESETS = {
     # center_amount  - сколько околецентрового прямого звука уходит в FC (0..1)
     # center_width   - полуширина "центра" по панораме (0..1: 0.35 ~ узкий центр)
@@ -72,7 +76,7 @@ def read_audio(path):
         r = subprocess.run(['ffmpeg', '-v', 'error', '-y', '-i', path, '-vn',
                             '-c:a', 'pcm_f32le', tmp])
         if r.returncode != 0 or not os.path.exists(tmp):
-            raise SystemExit(f'Не удалось прочитать файл: {path}')
+            raise RuntimeError(f'Не удалось прочитать файл: {path}')
         data, sr = sf.read(tmp, always_2d=True, dtype='float32')
         return data, sr
 
@@ -95,9 +99,10 @@ def lowpass(x, sr, fc, order=4):
     return signal.sosfiltfilt(sos, x).astype(np.float32)
 
 
-def upmix_stereo(L, R, sr, p, debug=None):
+def upmix_stereo(L, R, sr, p, debug=None, progress=None):
     """Ядро: direct/ambient разложение в STFT-области. Возвращает FL..SR (без LFE).
-    debug: если dict - в него складываются промежуточные массивы последнего чанка."""
+    debug: если dict - в него складываются промежуточные массивы последнего чанка.
+    progress: callable(доля_готовности 0..1) -> bool; False = прервать (ConvertAborted)."""
     N = len(L)
     win = int(getattr(p, 'window', 4096))
     hop = win // 4
@@ -222,6 +227,10 @@ def upmix_stereo(L, R, sr, p, debug=None):
                 s = int(starts[i])
                 buf[s:s + win] += td[i]
 
+        if progress is not None:
+            if progress(t1 / nframes) is False:
+                raise ConvertAborted()
+
     # Делить можно только там, где окно реально набрало вес; у самых первых
     # сэмплов hann^2 ~ 1e-13, и деление на "пол" дало бы гигантский шип.
     nrm = norm[:N]
@@ -234,10 +243,10 @@ def upmix_stereo(L, R, sr, p, debug=None):
     return result
 
 
-def upmix_mono(M, sr, p):
+def upmix_mono(M, sr, p, log=print):
     """Моно -> 5.1: фронт честно, тылы синтезируются декорреляцией."""
-    print('ВНИМАНИЕ: вход моно - тылы будут синтетическими (декорреляция), '
-          'это единственный честный способ получить их из моно.')
+    log('ВНИМАНИЕ: вход моно - тылы будут синтетическими (декорреляция), '
+        'это единственный честный способ получить их из моно.')
     FL = M.copy()
     FR = M.copy()
     FC = (0.7071 * M).astype(np.float32)
@@ -247,6 +256,92 @@ def upmix_mono(M, sr, p):
     g = db2lin(-6.0)
     SL *= g; SR *= g
     return {'FL': FL, 'FR': FR, 'FC': FC, 'SL': SL, 'SR': SR}
+
+
+def convert(input_path, output_path, p, *, no_lfe=False, trim_db=0.0,
+            bit_depth=24, progress=None, log=print):
+    """Полный конвейер: чтение -> апмикс -> пост-обработка -> запись.
+
+    p: объект с параметрами пресета (center_amount, center_width, front_amb,
+       surr_amount, surr_lpf, surr_gain_db, decorrelate, lfe_lpf, lfe_gain_db,
+       smooth_tc) + window.
+    progress: callable(доля 0..1) -> bool (False = отменить).
+    log: куда печатать (CLI - print, GUI - очередь в текстовое поле).
+    Бросает ValueError/RuntimeError/ConvertAborted.
+    """
+    data, sr = read_audio(input_path)
+    if data.shape[1] > 2:
+        raise ValueError('Вход должен быть стерео или моно, '
+                         f'а в файле {data.shape[1]} каналов.')
+
+    log(f'Вход: {input_path}  [{data.shape[1]} канал(а), {sr} Гц, '
+        f'{len(data) / sr:.1f} c]')
+    log(f'Настройки: center={p.center_amount:.2f} (ширина {p.center_width:.2f}) | '
+        f'front_amb={p.front_amb:.2f} | тылы: кол-во={p.surr_amount:.2f}, '
+        f'{p.surr_gain_db:+.1f} дБ, ФНЧ {p.surr_lpf or "выкл"} Гц, '
+        f'декорр.={"вкл" if p.decorrelate else "выкл"} | '
+        f'LFE={"вкл" if not no_lfe else "выкл"}'
+        + ('' if no_lfe else f' ({p.lfe_lpf} Гц, {p.lfe_gain_db:+.1f} дБ)')
+        + f' | сглаживание={p.smooth_tc:.2f} c | окно STFT={p.window}')
+
+    if data.shape[1] == 2:
+        ch = upmix_stereo(data[:, 0].copy(), data[:, 1].copy(), sr, p,
+                          progress=progress)
+    else:
+        ch = upmix_mono(data[:, 0].copy(), sr, p, log=log)
+        if progress is not None:
+            progress(1.0)
+
+    FL, FR, FC, SL, SR = ch['FL'], ch['FR'], ch['FC'], ch['SL'], ch['SR']
+
+    # LFE из фронтальной суммы (восстанавливаем то, что ушло в центр)
+    if no_lfe:
+        LFE = np.zeros_like(FL)
+    else:
+        front_sum = 0.5 * (FL + FR) + 0.7071 * FC
+        LFE = lowpass(front_sum, sr, p.lfe_lpf) * db2lin(p.lfe_gain_db)
+
+    # Пост-обработка тылов: декорреляция + ФНЧ + трим
+    if p.decorrelate:
+        SL = decorrelate(SL, sr, DECOR_TAPS_L)
+        SR = decorrelate(SR, sr, DECOR_TAPS_R)
+    if p.surr_lpf and p.surr_lpf > 0:
+        SL = lowpass(SL, sr, p.surr_lpf)
+        SR = lowpass(SR, sr, p.surr_lpf)
+    SL *= db2lin(p.surr_gain_db)
+    SR *= db2lin(p.surr_gain_db)
+
+    out = np.stack([FL, FR, FC, LFE, SL, SR], axis=1).astype(np.float32)
+
+    if trim_db:
+        out *= db2lin(trim_db)
+
+    peak = float(np.abs(out).max())
+    if peak > 0.99:
+        out *= 0.99 / peak
+        log(f'Пик превышал 0 dBFS ({20 * np.log10(peak):+.2f} дБ) - '
+            f'все каналы притушены на {20 * np.log10(0.99 / peak):.2f} дБ.')
+
+    ext = os.path.splitext(output_path)[1].lower()
+    bits = bit_depth
+    if ext in ('.wav', '.flac'):
+        if ext == '.flac' and bits == 32:
+            bits = 24   # FLAC не хранит 32-битный целочисленный поток
+            log('Примечание: FLAC поддерживает максимум 24 бита - выхожу в 24.')
+        subtype = f'PCM_{bits}'
+    else:
+        subtype = None
+    sf.write(output_path, out, sr, subtype=subtype)
+
+    names = ('FL', 'FR', 'FC', 'LFE', 'SL', 'SR')
+    fmt = f'PCM {bits}-bit' if subtype else ext.lstrip('.') or 'audio'
+    log(f'Выход: {output_path}  [5.1, {sr} Гц, {fmt}]')
+    for i, nm in enumerate(names):
+        c = out[:, i]
+        rms = 20 * np.log10(max(np.sqrt(np.mean(c ** 2)), 1e-12))
+        pk = 20 * np.log10(max(np.abs(c).max(), 1e-12))
+        log(f'  {nm:>3}: RMS {rms:7.2f} dBFS   peak {pk:7.2f} dBFS')
+    return output_path
 
 
 def main():
@@ -301,78 +396,11 @@ def main():
     if args.lfe_db is not None: p.lfe_gain_db = args.lfe_db
     if args.no_decor: p.decorrelate = False
 
-    data, sr = read_audio(args.input)
-    if data.shape[1] > 2:
-        raise SystemExit('Ошибка: вход должен быть стерео или моно, '
-                         f'а в файле {data.shape[1]} каналов.')
-
-    print(f'Вход: {args.input}  [{data.shape[1]} канал(а), {sr} Гц, '
-          f'{len(data) / sr:.1f} c]')
-    print(f'Настройки: пресет={args.preset} | center={p.center_amount:.2f} '
-          f'(ширина {p.center_width:.2f}) | front_amb={p.front_amb:.2f} | '
-          f'тылы: кол-во={p.surr_amount:.2f}, {p.surr_gain_db:+.1f} дБ, '
-          f'ФНЧ {p.surr_lpf or "выкл"} Гц, декорр.={"вкл" if p.decorrelate else "выкл"} | '
-          f'LFE={"вкл" if not args.no_lfe else "выкл"}'
-          + ('' if args.no_lfe else f' ({p.lfe_lpf} Гц, {p.lfe_gain_db:+.1f} дБ)')
-          + f' | сглаживание={p.smooth_tc:.2f} c | окно STFT={p.window}')
-
-    if data.shape[1] == 2:
-        ch = upmix_stereo(data[:, 0].copy(), data[:, 1].copy(), sr, p)
-    else:
-        ch = upmix_mono(data[:, 0].copy(), sr, p)
-
-    FL, FR, FC, SL, SR = ch['FL'], ch['FR'], ch['FC'], ch['SL'], ch['SR']
-
-    # LFE из фронтальной суммы (восстанавливаем то, что ушло в центр)
-    if args.no_lfe:
-        LFE = np.zeros_like(FL)
-    else:
-        front_sum = 0.5 * (FL + FR) + 0.7071 * FC
-        LFE = lowpass(front_sum, sr, p.lfe_lpf) * db2lin(p.lfe_gain_db)
-
-    # Пост-обработка тылов: декорреляция + ФНЧ + трим
-    if p.decorrelate:
-        SL = decorrelate(SL, sr, DECOR_TAPS_L)
-        SR = decorrelate(SR, sr, DECOR_TAPS_R)
-    if p.surr_lpf and p.surr_lpf > 0:
-        SL = lowpass(SL, sr, p.surr_lpf)
-        SR = lowpass(SR, sr, p.surr_lpf)
-    SL *= db2lin(p.surr_gain_db)
-    SR *= db2lin(p.surr_gain_db)
-
-    out = np.stack([FL, FR, FC, LFE, SL, SR], axis=1).astype(np.float32)
-
-    if args.trim_db:
-        out *= db2lin(args.trim_db)
-
-    peak = float(np.abs(out).max())
-    if peak > 0.99:
-        out *= 0.99 / peak
-        print(f'Пик превышал 0 dBFS ({20 * np.log10(peak):+.2f} дБ) - '
-              f'все каналы притушены на {20 * np.log10(0.99 / peak):.2f} дБ.')
-
-    ext = os.path.splitext(args.output)[1].lower()
-    bits = args.bit_depth
-    if ext in ('.wav', '.flac'):
-        if ext == '.flac' and bits == 32:
-            bits = 24   # FLAC не хранит 32-битный целочисленный поток
-            print('Примечание: FLAC поддерживает максимум 24 бита - выхожу в 24.')
-        subtype = f'PCM_{bits}'
-    else:
-        subtype = None
-    sf.write(args.output, out, sr, subtype=subtype)
-
-    names = ('FL', 'FR', 'FC', 'LFE', 'SL', 'SR')
-    fmt = f'PCM {bits}-bit' if subtype else ext.lstrip('.') or 'audio'
-    print(f'Выход: {args.output}  [5.1, {sr} Гц, {fmt}]')
     try:
-        for i, nm in enumerate(names):
-            c = out[:, i]
-            rms = 20 * np.log10(max(np.sqrt(np.mean(c ** 2)), 1e-12))
-            pk = 20 * np.log10(max(np.abs(c).max(), 1e-12))
-            print(f'  {nm:>3}: RMS {rms:7.2f} dBFS   peak {pk:7.2f} dBFS')
-    except BrokenPipeError:
-        pass
+        convert(args.input, args.output, p, no_lfe=args.no_lfe,
+                trim_db=args.trim_db, bit_depth=args.bit_depth, log=print)
+    except (ConvertAborted, ValueError, RuntimeError) as e:
+        raise SystemExit(f'Ошибка: {e}')
 
 
 if __name__ == '__main__':
