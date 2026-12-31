@@ -84,6 +84,34 @@ stereo51-gui                    # если установлен pip-пакето
 Конвертация выполняется в фоновом потоке — окно не замирает. GUI и CLI
 используют один и тот же движок (`convert()`), результаты идентичны.
 
+## CUE-образы (альбомы)
+
+Если у вас целый альбом одним файлом + `.cue` — просто скармливайте программе
+`.cue` (аудио должно лежать рядом). Образ конвертируется **целиком**, поэтому
+разложение не ломается на стыках треков, а затем:
+
+```bash
+# нарезать на отдельные 5.1-треки (по умолчанию): "01 - Название.flac", ...
+python stereo51.py album.cue outdir/
+
+# или один 5.1-файл + обновлённый .cue (с теми же INDEX/названиями)
+python stereo51.py album.cue outdir/ --cue-mode image
+```
+
+В GUI то же самое: выберите `.cue`, появится переключатель режима, а поле
+«Выход» станет папкой.
+
+Подробности:
+- границы треков — по `INDEX 01`; pregap следующего трека остаётся в конце
+  предыдущего (конвенция EAC по умолчанию — аудио не теряется и не дублируется);
+- кодировка `.cue` — UTF-8 (в т.ч. с BOM) или cp1251, русские названия
+  сохраняются;
+- формат образа — любой читаемый (flac/wav/ape/wv/mp3/…, для экзотики нужен
+  `ffmpeg`); из `FILE` в cue берётся имя, при необходимости ищется рядом
+  по расширениям;
+- метаданные альбома (`PERFORMER`/`TITLE`/`REM`) переносятся в новый cue
+  в режиме image.
+
 ## Быстрый старт
 
 ```bash
@@ -128,6 +156,7 @@ python stereo51_gui.py
 | Опция | Диапазон | Что делает |
 |---|---|---|
 | `--preset` | `music` / `film` | базовый набор параметров |
+| `--cue-mode` | `tracks` / `image` | для `.cue`-входа: нарезать на треки или один файл + cue |
 | `--center` | 0…1 | сколько околецентрового звука уходит в FC |
 | `--center-width` | 0…1 | полуширина «центра» по панораме (меньше = строже) |
 | `--front-amb` | 0…1 | сколько «комнаты» оставить во фронте (0 = сухой фронт) |
@@ -181,6 +210,15 @@ python tools/check_upmix.py test51.wav
 330 Гц — во FR (−25.7 = входу), бас — в LFE и фронте, «зал» 3–8 кГц — в
 тылах. Прямой звук сохраняется с точностью 0.0 дБ.
 
+Для CUE-режима есть отдельный генератор альбома (4 трека с уникальными
+частотами, названия в cp1251, pregap у одного трека):
+
+```bash
+python tools/make_test_cue.py /tmp/album
+python stereo51.py /tmp/album/Альбом\ Гром.cue /tmp/album/out
+# в каждом треке — своя доминирующая частота, 6 каналов, имена не искажены
+```
+
 ## Ограничения и советы
 
 - Автоматическая защита от клиппинга: если пик каналов превышает 0 dBFS, весь
@@ -193,15 +231,21 @@ python tools/check_upmix.py test51.wav
 
 ## English summary
 
-CLI stereo-to-5.1 upmixer using direct/ambient decomposition: an
+GUI + CLI stereo-to-5.1 upmixer using direct/ambient decomposition: an
 EMA-smoothed 2×2 cross-spectral matrix per STFT bin is eigendecomposed, so
 the dominant eigenvector gives the panning direction of coherent sound and
 the eigenvalue spread separates direct content from uncorrelated ambience.
 Front channels stay untouched (hard-panned sources are preserved to 0.0 dB),
 near-center content feeds FC with partial subtraction, decorrelated
 low-passed ambience feeds SL/SR, and an LPF sum of the fronts feeds LFE.
-Presets: `music` / `film`; every parameter is a CLI knob. Python 3.8+,
-numpy/scipy/soundfile. MIT license.
+CUE sheet albums: the whole image is upmixed at once (track boundaries do
+not break the decomposition), then split into per-track 5.1 files
+(INDEX 01 boundaries, EAC-style gap handling) or rewritten as one 5.1
+image + regenerated .cue; UTF-8/cp1251 encodings supported.
+Presets: `music` / `film`; every parameter is a knob in both CLI and GUI.
+A single-file Windows EXE is built automatically by GitHub Actions and
+published under Releases. Python 3.8+, numpy/scipy/soundfile, tkinter.
+MIT license.
 
 ## Лицензия
 
