@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """stereo51 — графический интерфейс (tkinter).
 
-Обёртка над convert() из stereo51.py: выбор файлов, пресеты music/film,
-все настройки слайдерами, прогресс-бар, лог с RMS/peak по каналам,
-отмена во время обработки. Конвертация идёт в фоновом потоке,
+Обёртка над convert()/convert_cue() из stereo51.py: выбор файлов и .cue-образов,
+пресеты music/film, все настройки слайдерами, прогресс-бар, лог с RMS/peak
+по каналам, отмена во время обработки. Конвертация идёт в фоновом потоке,
 общение с GUI — через очередь (tkinter не потокобезопасен).
 """
 import os
@@ -14,11 +14,12 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from types import SimpleNamespace
 
-from stereo51 import PRESETS, ConvertAborted, convert
+from stereo51 import PRESETS, ConvertAborted, convert, convert_cue
 
 APP_TITLE = 'stereo51 — стерео → 5.1'
-AUDIO_EXTS = [('.wav,flac,mp3 и др.', '*.wav;*.flac;*.mp3;*.ogg;*.aac;*.m4a;*.opus;*.wma'),
+AUDIO_EXTS = [('.wav,flac,mp3,cue и др.', '*.wav;*.flac;*.mp3;*.ogg;*.aac;*.m4a;*.opus;*.wma;*.cue'),
               ('WAV', '*.wav'), ('FLAC', '*.flac'), ('MP3', '*.mp3'),
+              ('CUE (образ альбома)', '*.cue'),
               ('Все файлы', '*.*')]
 
 
@@ -63,14 +64,29 @@ class App(tk.Tk):
         ttk.Entry(ffiles, textvariable=self.in_var).grid(
             row=0, column=1, sticky='we', padx=4)
         ttk.Button(ffiles, text='Обзор…', command=self.pick_in).grid(row=0, column=2)
-        ttk.Label(ffiles, text='Выход:').grid(row=1, column=0, sticky='w')
+        self.out_label = ttk.Label(ffiles, text='Выход:')
+        self.out_label.grid(row=1, column=0, sticky='w')
         self.out_var = tk.StringVar()
         out_entry = ttk.Entry(ffiles, textvariable=self.out_var)
         out_entry.grid(row=1, column=1, sticky='we', padx=4)
         out_entry.bind('<FocusIn>', lambda e: self.on_out_edit())
         ttk.Button(ffiles, text='Обзор…', command=self.pick_out).grid(row=1, column=2)
+        # --- режим для CUE-образов ---
+        fcue = ttk.Frame(ffiles)
+        fcue.grid(row=2, column=1, columnspan=2, sticky='w', pady=(2, 0))
+        self.cue_frame = fcue
+        self.cue_row_label = ttk.Label(ffiles, text='Режим CUE:')
+        self.cue_row_label.grid(row=2, column=0, sticky='w')
+        self.cue_mode_var = tk.StringVar(value='tracks')
+        ttk.Radiobutton(fcue, text='нарезать на треки',
+                        variable=self.cue_mode_var, value='tracks').pack(side='left')
+        ttk.Radiobutton(fcue, text='один файл + CUE',
+                        variable=self.cue_mode_var, value='image').pack(side='left', padx=(10, 0))
+        self.cue_frame.grid_remove()
+        self.cue_row_label.grid_remove()
         ffiles.columnconfigure(1, weight=1)
-        self.in_var.trace_add('write', lambda *_: self._sync_out())
+        self.in_var.trace_add('write', lambda *_: (self._sync_out(),
+                                                   self._update_cue_ui()))
 
         # --- пресет + движок + выход ---
         fp = ttk.Frame(main)
@@ -161,13 +177,18 @@ class App(tk.Tk):
     # ---------- обработчики ----------
 
     def pick_in(self):
-        p = filedialog.askopenfilename(title='Входной стерео/моно файл',
+        p = filedialog.askopenfilename(title='Входной стерео/моно файл или .cue',
                                        filetypes=AUDIO_EXTS)
         if p:
             self.in_var.set(p)
             self._sync_out(force=True)
 
     def pick_out(self):
+        if self._is_cue():
+            p = filedialog.askdirectory(title='Папка для 5.1-файлов')
+            if p:
+                self.out_var.set(p)
+            return
         p = filedialog.asksaveasfilename(
             title='Куда сохранить 5.1',
             defaultextension='.flac',
@@ -176,12 +197,29 @@ class App(tk.Tk):
         if p:
             self.out_var.set(p)
 
+    def _is_cue(self):
+        return self.in_var.get().strip().lower().endswith('.cue')
+
+    def _update_cue_ui(self):
+        cue = self._is_cue()
+        self.out_label.config(text='Папка:' if cue else 'Выход:')
+        if cue:
+            self.cue_frame.grid()
+            self.cue_row_label.grid()
+        else:
+            self.cue_frame.grid_remove()
+            self.cue_row_label.grid_remove()
+
     def _sync_out(self, force=False):
         """Обновляет путь выхода, пока пользователь не поменял его сам."""
         if not force and getattr(self, '_out_touched', False):
             return
         inp = self.in_var.get()
-        if inp:
+        if not inp:
+            return
+        if inp.lower().endswith('.cue'):
+            self.out_var.set(os.path.splitext(inp)[0] + '_51')
+        else:
             ext = '.wav' if inp.lower().endswith('.wav') else '.flac'
             self.out_var.set(default_output(inp, ext))
 
@@ -259,9 +297,16 @@ class App(tk.Tk):
 
         def run():
             try:
-                convert(inp, outp, p, no_lfe=no_lfe, bit_depth=bits,
-                        progress=progress, log=log)
-                self.q.put(('done', outp))
+                if inp.lower().endswith('.cue'):
+                    made = convert_cue(inp, outp, p,
+                                       mode=self.cue_mode_var.get(),
+                                       no_lfe=no_lfe, bit_depth=bits,
+                                       progress=progress, log=log)
+                    self.q.put(('done', f'{len(made)} файл(ов) → {outp}'))
+                else:
+                    convert(inp, outp, p, no_lfe=no_lfe, bit_depth=bits,
+                            progress=progress, log=log)
+                    self.q.put(('done', outp))
             except ConvertAborted:
                 self.q.put(('status', 'Отменено'))
             except Exception as e:

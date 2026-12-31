@@ -20,9 +20,16 @@
        LFE   - ФНЧ-сумма фронтальных каналов (bass management).
 
 Выход: 6 каналов в порядке FL FR FC LFE SL SR (стандартный 5.1 WAV/FLAC).
+
+Поддержка CUE: образ альбома (один стерео/моно файл + .cue) конвертируется
+целиком (разложение по всему образу, границы треков не ломают математику),
+затем либо нарезается на отдельные 5.1-треки (границы - INDEX 01, pregap
+следующего трека остаётся в конце предыдущего - конвенция EAC), либо пишется
+один 5.1-файл с обновлённым .cue.
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -344,11 +351,226 @@ def convert(input_path, output_path, p, *, no_lfe=False, trim_db=0.0,
     return output_path
 
 
+# --------------------------------------------------------------------------
+# CUE-образы
+# --------------------------------------------------------------------------
+
+_CUE_LINE = re.compile(r'^\s*(?:"([^"]*)"|(\S+))\s+(.*)$')
+
+
+def _sanitize(name, max_len=180):
+    """Имя файла без запрещённых символов."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name).strip(' .')
+    return (name[:max_len] or 'track')
+
+
+def parse_cue(path):
+    """Минимальный парсер CUE: REM, FILE, TRACK, TITLE, PERFORMER, INDEX.
+
+    Возвращает dict: file (имя из FILE), tracks=[{num, title, performer,
+    start_frames (INDEX 01), pregap_frames (INDEX 00, 0 если нет)}],
+    meta={TITLE, PERFORMER, REM ...} (в верхнем регистре ключей).
+    Время - кадры CUE (75/сек). Кодировка: UTF-8 (в т.ч. BOM), иначе cp1251.
+    """
+    raw = open(path, 'rb').read()
+    for enc in ('utf-8-sig', 'cp1251', 'latin-1'):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    cue_dir = os.path.dirname(os.path.abspath(path))
+    tracks, meta = [], {}
+    cur = None
+    n_files = 0
+    cue_file = None
+    for line in text.splitlines():
+        m = _CUE_LINE.match(line)
+        if not m:
+            continue
+        key = (m.group(1) or m.group(2)).upper()
+        rest = m.group(3).strip()
+        if key == 'FILE':
+            n_files += 1
+            if n_files > 1:
+                raise ValueError('CUE с несколькими FILE не поддерживается '
+                                 '(образ должен быть одним файлом)')
+            m2 = re.match(r'"([^"]*)"', rest)
+            cue_file = m2.group(1) if m2 else rest.split()[0]
+        elif key == 'TRACK':
+            cur = dict(num=int(rest.split()[0]), title='', performer='',
+                       start_frames=None, pregap_frames=0)
+            tracks.append(cur)
+        elif key == 'TITLE':
+            if cur is None:
+                meta['TITLE'] = rest.strip('"')
+            else:
+                cur['title'] = rest.strip('"')
+        elif key == 'PERFORMER':
+            if cur is None:
+                meta['PERFORMER'] = rest.strip('"')
+            else:
+                cur['performer'] = rest.strip('"')
+        elif key == 'INDEX':
+            parts = rest.split()
+            if len(parts) != 2 or ':' not in parts[1]:
+                continue
+            n, tstamp = parts
+            try:
+                mm, ss, ff = tstamp.split(':')
+                frames = (int(mm) * 60 + int(ss)) * 75 + int(ff)
+            except ValueError:
+                continue
+            if int(n) == 0:
+                if cur is not None:
+                    cur['pregap_frames'] = frames
+            elif int(n) == 1 and cur is not None and cur['start_frames'] is None:
+                cur['start_frames'] = frames
+        elif key == 'REM':
+            parts = rest.split(None, 1)
+            if parts:
+                meta['REM_' + parts[0].upper()] = parts[1].strip('"') if len(parts) > 1 else ''
+    if not tracks:
+        raise ValueError(f'В {path} не найдено треков (TRACK)')
+    for t in tracks:
+        if t['start_frames'] is None:
+            raise ValueError(f'Трек {t["num"]} без INDEX 01')
+    if cue_file is None:
+        raise ValueError(f'В {path} нет строки FILE')
+    return dict(file=cue_file, tracks=tracks, meta=meta, dir=cue_dir)
+
+
+def find_cue_audio(cue):
+    """Ищет аудиофайл образа: как записан в FILE, иначе по базовому имени."""
+    cand = [os.path.join(cue['dir'], cue['file'])]
+    base = os.path.splitext(cue['file'])[0]
+    for ext in ('.flac', '.wav', '.ape', '.wv', '.mp3', '.ogg', '.m4a', '.opus'):
+        cand.append(os.path.join(cue['dir'], base + ext))
+        cand.append(os.path.join(cue['dir'],
+                                 os.path.basename(base) + ext))
+    for c in cand:
+        if os.path.isfile(c):
+            return c
+    raise ValueError(f'Не найден аудиофайл образа (FILE "{cue["file"]}"), '
+                     f'искал рядом с .cue: ' + '; '.join(sorted(set(cand))))
+
+
+def _write_audio(out, sr, path, bits):
+    """Пишет 6-канальный массив, выбирая subtype по расширению."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in ('.wav', '.flac'):
+        if ext == '.flac' and bits == 32:
+            bits = 24
+        sf.write(path, out, sr, subtype=f'PCM_{bits}')
+    else:
+        sf.write(path, out, sr)
+    return bits
+
+
+def _fmt_mmssff(frames):
+    s, ff = divmod(frames, 75)
+    m, s = divmod(s, 60)
+    return f'{m:02d}:{s:02d}:{ff:02d}'
+
+
+def convert_cue(cue_path, out_dir, p, *, mode='tracks', no_lfe=False,
+                trim_db=0.0, bit_depth=24, progress=None, log=print):
+    """CUE-образ -> 5.1.
+
+    mode='tracks': отдельные файлы '01 - Title.flac' (+ pregap следующего
+    трека в конце предыдущего, конвенция EAC), 5.1-статистика на весь альбом.
+    mode='image': один 5.1-файл + переписанный .cue (имя файла и расширение).
+    Возвращает список созданных файлов.
+    """
+    cue = parse_cue(cue_path)
+    audio_path = find_cue_audio(cue)
+    tracks = cue['tracks']
+    meta = cue['meta']
+    os.makedirs(out_dir, exist_ok=True)
+
+    log(f'CUE: {cue_path}')
+    log(f'Образ: {audio_path}  |  треков: {len(tracks)}'
+        + (f'  |  альбом: «{meta.get("TITLE", "?")}"'
+           f' - {meta.get("PERFORMER", "?")}' if meta.get('TITLE') else ''))
+
+    # Апмиксим весь образ целиком: границы треков не влияют на разложение
+    def st_progress(frac):
+        return progress(0.85 * frac) if progress is not None else True
+
+    tmp_out = os.path.join(out_dir, '.s51_album_tmp.flac')
+    try:
+        convert(audio_path, tmp_out, p, no_lfe=no_lfe, trim_db=trim_db,
+                bit_depth=bit_depth, progress=st_progress, log=log)
+        data, sr = sf.read(tmp_out, always_2d=True, dtype='float32')
+    finally:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+
+    # Границы треков в сэмплах: INDEX 01, последний - до конца файла
+    starts = []
+    for t in tracks:
+        starts.append(int(round(t['start_frames'] * sr / 75.0)))
+    ends = starts[1:] + [len(data)]
+    for i, t in enumerate(tracks):
+        if not (0 <= starts[i] < ends[i] <= len(data)):
+            raise ValueError(f'Неверные границы трека {t["num"]} '
+                             f'(проверьте INDEX в .cue)')
+
+    made = []
+    if mode == 'tracks':
+        for i, t in enumerate(tracks):
+            title = t['title'] or f'Трек {t["num"]:02d}'
+            name = f'{t["num"]:02d} - {_sanitize(title)}.flac'
+            path = os.path.join(out_dir, name)
+            _write_audio(data[starts[i]:ends[i]], sr, path, bit_depth)
+            made.append(path)
+            dur = (ends[i] - starts[i]) / sr
+            log(f'  [{t["num"]:02d}] {title[:60]:<60} {int(dur // 60)}:'
+                f'{dur % 60:04.1f}')
+            if progress is not None:
+                if progress(0.85 + 0.15 * (i + 1) / len(tracks)) is False:
+                    raise ConvertAborted()
+    else:
+        base = _sanitize(os.path.splitext(os.path.basename(cue_path))[0])
+        audio_out = os.path.join(out_dir, base + '_51.flac')
+        _write_audio(data, sr, audio_out, bit_depth)
+        made.append(audio_out)
+        lines = [f'FILE "{os.path.basename(audio_out)}" WAVE']
+        if meta.get('PERFORMER'):
+            lines.append(f'PERFORMER "{meta["PERFORMER"]}"')
+        if meta.get('TITLE'):
+            lines.append(f'TITLE "{meta["TITLE"]}"')
+        for k, v in sorted(meta.items()):
+            if k.startswith('REM_'):
+                lines.append(f'REM {k[4:]} "{v}"' if v else f'REM {k[4:]}')
+        for i, t in enumerate(tracks):
+            lines.append(f'  TRACK {t["num"]:02d} AUDIO')
+            if t['performer']:
+                lines.append(f'    PERFORMER "{t["performer"]}"')
+            lines.append(f'    TITLE "{t["title"]}"')
+            if t['pregap_frames']:
+                lines.append(f'    INDEX 00 {_fmt_mmssff(t["pregap_frames"])}')
+            lines.append(f'    INDEX 01 {_fmt_mmssff(t["start_frames"])}')
+        cue_out = os.path.join(out_dir, base + '_51.cue')
+        with open(cue_out, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+        made.append(cue_out)
+        log(f'  CUE обновлён: {cue_out}')
+        if progress is not None:
+            progress(1.0)
+    return made
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description='Stereo -> 5.1 апмикс (direct/ambient разложение).')
-    ap.add_argument('input', help='входной аудиофайл (стерео или моно)')
-    ap.add_argument('output', help='выходной 5.1 файл (.wav или .flac)')
+        description='Stereo -> 5.1 апмикс (direct/ambient разложение); '
+                    'поддерживает CUE-образы альбомов.')
+    ap.add_argument('input', help='входной аудиофайл (стерео или моно) или .cue-образ')
+    ap.add_argument('output', help='выходной 5.1 файл (.wav/.flac); для .cue - '
+                                   'папка, куда положить результат')
+    ap.add_argument('--cue-mode', choices=('tracks', 'image'), default='tracks',
+                    help='для .cue-входа: tracks = нарезать на отдельные 5.1-треки '
+                         '(по умолчанию), image = один 5.1-файл + обновлённый .cue')
     ap.add_argument('--preset', choices=sorted(PRESETS), default='music',
                     help='пресет: music (фронт честный, тылы деликатные) или '
                          'film (диалог в центр, тылы активнее)')
@@ -395,6 +617,18 @@ def main():
     if args.lfe_lpf is not None: p.lfe_lpf = args.lfe_lpf
     if args.lfe_db is not None: p.lfe_gain_db = args.lfe_db
     if args.no_decor: p.decorrelate = False
+
+    if args.input.lower().endswith('.cue'):
+        if not os.path.isfile(args.input):
+            raise SystemExit(f'Ошибка: не найден файл {args.input}')
+        try:
+            made = convert_cue(args.input, args.output, p, mode=args.cue_mode,
+                               no_lfe=args.no_lfe, trim_db=args.trim_db,
+                               bit_depth=args.bit_depth, log=print)
+        except (ConvertAborted, ValueError, RuntimeError) as e:
+            raise SystemExit(f'Ошибка: {e}')
+        print(f'✔ Готово: {len(made)} файл(а) в «{args.output}»')
+        return
 
     try:
         convert(args.input, args.output, p, no_lfe=args.no_lfe,
