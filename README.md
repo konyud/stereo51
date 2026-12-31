@@ -86,9 +86,11 @@ stereo51-gui                    # если установлен pip-пакето
 
 ## CUE-образы (альбомы)
 
-Если у вас целый альбом одним файлом + `.cue` — просто скармливайте программе
-`.cue` (аудио должно лежать рядом). Образ конвертируется **целиком**, поэтому
-разложение не ломается на стыках треков, а затем:
+Работают оба варианта: целый альбом **одним файлом** + `.cue` и рип,
+**разбитый на файлы** (каждый трек в своём `FILE`). Скармливайте программе
+`.cue` (аудио должно лежать рядом). Все файлы образа склеиваются и
+конвертируются **целиком**, поэтому разложение не ломается на стыках
+треков, а затем:
 
 ```bash
 # нарезать на отдельные 5.1-треки (по умолчанию): "01 - Название.flac", ...
@@ -102,13 +104,18 @@ python stereo51.py album.cue outdir/ --cue-mode image
 «Выход» станет папкой.
 
 Подробности:
-- границы треков — по `INDEX 01`; pregap следующего трека остаётся в конце
-  предыдущего (конвенция EAC по умолчанию — аудио не теряется и не дублируется);
+- границы треков — по `INDEX 01` на общем таймлайне склеенного образа
+  (время каждого INDEX отсчитывается от начала своего `FILE`, как в
+  спецификации); pregap следующего трека остаётся в конце предыдущего
+  (конвенция EAC по умолчанию — аудио не теряется и не дублируется);
+- в режиме `image` INDEX-времена пересчитываются на общий таймлайн;
 - кодировка `.cue` — UTF-8 (в т.ч. с BOM) или cp1251, русские названия
   сохраняются;
-- формат образа — любой читаемый (flac/wav/ape/wv/mp3/…, для экзотики нужен
-  `ffmpeg`); из `FILE` в cue берётся имя, при необходимости ищется рядом
-  по расширениям;
+- формат файлов — любой читаемый (flac/wav/ape/wv/mp3/…, для экзотики нужен
+  `ffmpeg`); имя из `FILE` при необходимости ищется рядом по расширениям
+  (в cue может быть прописан `.wav`, а файл лежит `.flac`);
+- у всех файлов образа должна быть одинаковая частота дискретизации и число
+  каналов (иначе понятная ошибка);
 - метаданные альбома (`PERFORMER`/`TITLE`/`REM`) переносятся в новый cue
   в режиме image.
 
@@ -210,13 +217,19 @@ python tools/check_upmix.py test51.wav
 330 Гц — во FR (−25.7 = входу), бас — в LFE и фронте, «зал» 3–8 кГц — в
 тылах. Прямой звук сохраняется с точностью 0.0 дБ.
 
-Для CUE-режима есть отдельный генератор альбома (4 трека с уникальными
-частотами, названия в cp1251, pregap у одного трека):
+Для CUE-режима есть отдельные генераторы: однофайловый образ
+(`make_test_cue.py`) и разбитый на файлы с pregap и «неправильными»
+расширениями в cue (`make_test_cue_multi.py`):
 
 ```bash
 python tools/make_test_cue.py /tmp/album
 python stereo51.py /tmp/album/Альбом\ Гром.cue /tmp/album/out
 # в каждом треке — своя доминирующая частота, 6 каналов, имена не искажены
+
+python tools/make_test_cue_multi.py /tmp/album2
+python stereo51.py /tmp/album2/Альбом\ Осколки.cue /tmp/album2/out
+# разбитый образ: длительности 11.5/10/12/10 c (pregap в конце 1-го трека),
+# в режиме image INDEX-времена пересчитаны на общий таймлайн
 ```
 
 ## Ограничения и советы
@@ -238,10 +251,12 @@ the eigenvalue spread separates direct content from uncorrelated ambience.
 Front channels stay untouched (hard-panned sources are preserved to 0.0 dB),
 near-center content feeds FC with partial subtraction, decorrelated
 low-passed ambience feeds SL/SR, and an LPF sum of the fronts feeds LFE.
-CUE sheet albums: the whole image is upmixed at once (track boundaries do
+CUE sheet albums (single-file images and split rips with one FILE per
+track): all files are concatenated and upmixed at once (track boundaries do
 not break the decomposition), then split into per-track 5.1 files
-(INDEX 01 boundaries, EAC-style gap handling) or rewritten as one 5.1
-image + regenerated .cue; UTF-8/cp1251 encodings supported.
+(INDEX 01 boundaries on the shared timeline, EAC-style gap handling) or
+rewritten as one 5.1 image + regenerated .cue with INDEX times remapped
+to the shared timeline; UTF-8/cp1251 encodings supported.
 Presets: `music` / `film`; every parameter is a knob in both CLI and GUI.
 A single-file Windows EXE is built automatically by GitHub Actions and
 published under Releases. Python 3.8+, numpy/scipy/soundfile, tkinter.
